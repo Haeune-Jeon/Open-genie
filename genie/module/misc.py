@@ -10,6 +10,8 @@ from collections import defaultdict
 
 from genie.utils import default
 
+from pdb import set_trace as st
+
 class NamingProbe:
     
     def __init__(self, name_attr : str = 'name') -> None:
@@ -83,12 +85,13 @@ class ForwardBlock(nn.Module):
     ) -> None:
         super().__init__()
         
-        out_dim = default(out_dim, in_dim)
+        out_dim = default(out_dim, in_dim)  # 512
         if isinstance(hid_dim, int): hid_dim = (hid_dim,)
         hid_dim = default(hid_dim, ())
         
-        dims = (in_dim,) + hid_dim + (out_dim,)
+        dims = (in_dim,) + hid_dim + (out_dim,)  # (512, 512)
         
+        # st()
         self.net = nn.Sequential(
             nn.GroupNorm(num_groups, in_dim),
             *[nn.Sequential(
@@ -96,9 +99,11 @@ class ForwardBlock(nn.Module):
                 act_fn() if l < len(dims) - 2 or last_act else nn.Identity()
             ) for l, (inp_dim, out_dim) in enumerate(pairwise(dims))],
         )
+        # st()
         
     def forward(
         self,
         inp : Tensor
     ) -> Tensor:
+        # st()
         return self.net(inp)

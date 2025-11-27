@@ -1,6 +1,6 @@
 from genie.tokenizer import VideoTokenizer
-from genie.tokenizer import MAGVIT2_ENC_DESC
-from genie.tokenizer import MAGVIT2_DEC_DESC
+from genie.tokenizer import REPR_TOK_ENC
+from genie.tokenizer import REPR_TOK_DEC
 
 from genie.action import LatentAction
 from genie.dynamics import DynamicsModel

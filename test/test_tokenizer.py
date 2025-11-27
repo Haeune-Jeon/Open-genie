@@ -9,100 +9,35 @@ from genie.dataset import LightningPlatformer2D
 from genie.tokenizer import REPR_TOK_ENC
 from genie.tokenizer import REPR_TOK_DEC
 
-from genie.tokenizer import MAGVIT2_ENC_DESC
-from genie.tokenizer import MAGVIT2_DEC_DESC
-
-TEST_ENC_DESC = (
-    ('causal-conv3d', {
-        'in_channels': 3,
-        'out_channels': 64,
-        'kernel_size': 3,
+REPR_TOK_ENC = (
+    ('spacetime_downsample', {
+        'in_channels' : 3,
+        'kernel_size' : 3,
+        'out_channels' : 512,
+        'time_factor' : 1,
+        'space_factor' : 4,
     }),
-    ('video-residual', {
-        'in_channels': 64,
-        'kernel_size': 3,
-        'downsample': (1, 2),
-        'use_causal': True,
-        'use_blur': True,
+    ('space-time_attn', {
+        'n_rep' : 8,
+        'n_head': 8,
+        'd_head': 64,
+        'transpose' : True,
     }),
-    ('video-residual', {
-        'in_channels': 64,
-        'out_channels': 128,
-    }),
-    ('video-residual', {
-        'n_rep': 2,
-        'in_channels': 128,
-    }),
-    ('video-residual', {
-        'in_channels': 128,
-        'out_channels': 256,
-        'kernel_size': 3,
-        'downsample': 2,
-        'use_causal': True,
-    }),
-    ('causal-conv3d', {
-        'in_channels': 256,
-        'out_channels': 18,
-        'kernel_size': 3,
-    })
 )
 
-TEST_DEC_DESC = (
-    ('causal-conv3d', {
-        'in_channels': 18,
-        'out_channels': 128,
-        'kernel_size': 3,
-    }),
-    ('video-residual', {
-        'n_rep': 2,
-        'in_channels': 128,
-    }),
-    ('adaptive_group_norm', {
-        'num_groups': 8,
-        'num_channels': 128,
-        'has_ext' : True,
-        'dim_cond' : 18,
-    }),
-    ('video-residual', {
-        'n_rep': 2,
-        'in_channels': 128,
+REPR_TOK_DEC = (
+    ('space-time_attn', {
+        'n_rep' : 8,
+        'n_head': 8,
+        'd_head': 64,
+        'transpose' : True,
     }),
     ('depth2spacetime_upsample', {
-        'in_channels': 128,
-        'kernel_size': 3,
-        'time_factor': 2,
-        'space_factor': 2,
-    }),
-    ('adaptive_group_norm', {
-        'num_groups': 8,
-        'num_channels': 128,
-        'has_ext' : True,
-        'dim_cond' : 18,
-    }),
-    ('video-residual', {
-        'in_channels': 128,
-        'out_channels': 64,
-    }),
-    ('video-residual', {
-        'n_rep': 2,
-        'in_channels': 64,
-    }),
-    ('depth2spacetime_upsample', {
-        'in_channels': 64,
-        'kernel_size': 3,
-        'time_factor': 1,
-        'space_factor': 2,
-    }),
-    ('adaptive_group_norm', {
-        'num_groups': 8,
-        'num_channels': 64,
-        'has_ext' : True,
-        'dim_cond' : 18,
-    }),
-    ('causal-conv3d', {
-        'in_channels': 64,
-        'out_channels': 3,
-        'kernel_size': 3,
+        'in_channels' : 512,
+        'kernel_size' : 3,
+        'out_channels' : 3,
+        'time_factor' : 1,
+        'space_factor' : 4,
     })
 )
 
@@ -116,7 +51,9 @@ with open(local_settings, 'r') as f:
 class TestVideoTokenizer(unittest.TestCase):
     def setUp(self):
         
-        self.d_codebook = 18
+        # keep codebook size small for unit tests to avoid huge intermediate tensors
+        # (large d_codebook leads to codebook_size = 2**d_codebook which can OOM)
+        self.d_codebook = 8
         self.n_codebook = 1
         
         self.batch_size = 2
@@ -133,8 +70,8 @@ class TestVideoTokenizer(unittest.TestCase):
         self.tokenizer = VideoTokenizer(
             # enc_desc = REPR_TOK_ENC,
             # dec_desc = REPR_TOK_DEC,
-            enc_desc = MAGVIT2_ENC_DESC,
-            dec_desc = MAGVIT2_DEC_DESC,
+            enc_desc = REPR_TOK_ENC,
+            dec_desc = REPR_TOK_DEC,
             
             disc_kwargs=dict(
                 # Discriminator parameters
@@ -178,6 +115,7 @@ class TestVideoTokenizer(unittest.TestCase):
             self.img_w
         )
 
+    # 인코더만 테스트 (출력 shape 확인)
     def test_encode(self):
         encoded = self.tokenizer.encode(self.video)
         self.assertEqual(encoded.shape, (
@@ -188,6 +126,7 @@ class TestVideoTokenizer(unittest.TestCase):
             self.img_w // self.space_down
         ))  # Check output shape
 
+    # 디코더만 테스트 (입력 quantized 텐서로 출력 shape 확인)
     def test_decode(self):
         quantized = torch.randn(
             self.batch_size,

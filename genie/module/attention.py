@@ -12,6 +12,8 @@ from einops.layers.torch import Rearrange
 from genie.module.misc import ForwardBlock
 from genie.utils import default, exists
 
+from pdb import set_trace as st
+
 # Adapted from lucidrains/rotary-embedding-torch at:
 # https://github.com/lucidrains/rotary-embedding-torch/
 class RotaryEmbedding(nn.Module):
@@ -173,10 +175,12 @@ class Attention(nn.Module):
     ) -> None:
         super().__init__()
         
-        self.d_inp = default(d_inp, n_head * d_head)
+        self.d_inp = default(d_inp, 64)
         self.d_out = default(d_out, self.d_inp)
+        self.d_head = d_head  # Add this line
+        self.n_head = n_head  # Add this line
         
-        self.norm = nn.LayerNorm(n_head * d_head)
+        self.norm = nn.LayerNorm(self.d_inp)
         self.embed = nn.Identity()
         
         self.to_qkv = Adapter(
@@ -216,7 +220,6 @@ class Attention(nn.Module):
                 (batch_size, sequence_length, embedding_size).
         '''
         
-        qry = self.embed(qry)
         qry = self.norm(qry)
         
         key = default(key, qry)
@@ -225,10 +228,13 @@ class Attention(nn.Module):
         # Project the input sequence into query, key, and value
         q, k, v = self.to_qkv(qry, key, val)
         
+        q = self.embed(q)
+        k = self.embed(k)
+        
         # Compute the self-attention using fast flash-attention
         attn = scaled_dot_product_attention(q, k, v,
             attn_mask=mask,
-            is_causal=self.causal,
+            is_causal=self.causal,  # 너가 디폴트로 실행됨
             dropout_p=self.dropout,
             scale=self.scale,
         )
@@ -272,7 +278,7 @@ class SpatialAttention(Attention):
         )
         
         # Use 2d-rotary embedding for spatial attention
-        self.embed = RotaryEmbedding(self.d_inp, kind='2d') if embed else nn.Identity()
+        self.embed = RotaryEmbedding(self.d_head, kind='2d') if embed else nn.Identity()
         
         self.transpose = transpose
     
@@ -285,7 +291,7 @@ class SpatialAttention(Attention):
     ) -> Tensor:
         transpose = default(transpose, self.transpose)
         
-        pattern = 'b c ... h w' if transpose else 'b ... h w c'
+        pattern = 'b c ... h w'
         inp = rearrange(video, f'{pattern} -> b ... h w c')
         b, *t, h, w, c = video.shape
         
@@ -293,6 +299,7 @@ class SpatialAttention(Attention):
         inp, s_ps = pack([inp], 'b * c')
         
         # We expect the condition to be space-wise, i.e. of shape (batch, h * w, feat)
+        # 지금 코드상으로 cond가 None이니까 skip
         cond = repeat(cond, 'b hw c -> (b t) hw c', t=t if exists(t) else 1) if exists(cond) else None
         
         out = super().forward(
@@ -340,7 +347,7 @@ class TemporalAttention(Attention):
         )
         
         # Use 1d-rotary embedding for temporal attention
-        self.embed = RotaryEmbedding(self.d_inp, kind='1d') if embed else nn.Identity()
+        self.embed = RotaryEmbedding(self.d_head, kind='1d') if embed else nn.Identity()
         
         self.transpose = transpose
     
@@ -353,10 +360,10 @@ class TemporalAttention(Attention):
     ) -> Tensor:
         transpose = default(transpose, self.transpose)
         
-        pattern = 'b c t h w' if transpose else 'b t h w c'
-        inp = rearrange(video, f'{pattern} -> b h w t c')
+        pattern = 'b c t h w'
+        inp = rearrange(video, f'{pattern} -> b h w t c')  # [1, 32, 32, 64, 512]
         b, h, w, *_ = inp.shape
-        inp, ps = pack([inp], '* t c')
+        inp, ps = pack([inp], '* t c') # [1024, 64, 512]
         
         # We expect the condition to be time-wise, i.e. of shape (batch, time, feat)
         cond = repeat(cond, 'b t c -> (b h w) t c', h=h, w=w) if exists(cond) else None
@@ -365,10 +372,10 @@ class TemporalAttention(Attention):
             inp,
             key=cond,
             mask=mask,
-        )
+        )  # [1024, 64, 512]
         
-        out = unpack(out, ps, '* t c')[0]
-        return rearrange(out, f'b h w t c -> {pattern}')
+        out = unpack(out, ps, '* t c')[0]  # [1, 32, 32, 64, 512]
+        return rearrange(out, f'b h w t c -> {pattern}')  # [1, 512, 64, 32, 32]
     
 class SpaceTimeAttention(nn.Module):
     
@@ -397,11 +404,20 @@ class SpaceTimeAttention(nn.Module):
         if isinstance(embed, bool):
             embed = (embed, embed)
         
+        # Compute channel sizes for space/time heads and explicit in/out channels
+        space_hid = d_head[0] * n_head[0]
+        time_hid  = d_head[1] * n_head[1]
+
+        # Input channels to the block: if d_inp provided use it, otherwise
+        # use the spatial head size (space_hid). Out channels default to time_hid.
+        in_channels = default(d_inp, space_hid)
+        out_channels = default(d_out, time_hid)
+
         self.space_attn = SpatialAttention(
             n_head=n_head[0],
             d_head=d_head[0],
-            d_inp=d_inp,
-            d_out=None,
+            d_inp=in_channels,
+            d_out=space_hid,
             bias=bias,
             scale=scale,
             embed=embed[0],
@@ -410,17 +426,19 @@ class SpaceTimeAttention(nn.Module):
             transpose=transpose,
             **space_attn_kw,
         )
-        
+
+        # Temporal attention consumes the output of the spatial attention
+        # so set its input dim to `space_hid` to keep LayerNorm shapes consistent.
         self.temp_attn = TemporalAttention(
             n_head=n_head[1],
             d_head=d_head[1],
-            d_inp=None,
-            d_out=None,
+            d_inp=space_hid,
+            d_out=time_hid,
             bias=bias,
             scale=scale,
             embed=embed[1],
             # * Causal attention for temporal attention
-            causal=True, 
+            causal=True,
             dropout=dropout,
             transpose=transpose,
             **time_attn_kw,
@@ -437,7 +455,7 @@ class SpaceTimeAttention(nn.Module):
             padding=(kernel_size - 1) // 2,
         )
         
-        pattern = 'b c t h w' if transpose else 'b t h w c'
+        pattern = 'b c t h w'
         self.ffn = nn.Sequential(
             Rearrange(f'{pattern} -> b c t h w'),
             self.ffn,
@@ -462,13 +480,13 @@ class SpaceTimeAttention(nn.Module):
         if not isinstance(cond, tuple):
             cond = (cond, cond)
         
-        space_cond, time_cond = cond
+        space_cond, time_cond = cond  # (None, None)
         
         # We feed the video first through the spatial attention
         # and then through the temporal attention mechanism.
         # NOTE: Positional embeddings are added within the attention
-        video = self.space_attn(video, cond=space_cond, mask=mask) + self.space_skip(video)
-        video = self.temp_attn (video, cond=time_cond , mask=mask) + self.time_skip (video)
-        video = self.ffn(video) + self.ffn_skip(video)
+        video = self.space_attn(video, cond=space_cond, mask=mask) + self.space_skip(video)  # torch.Size([1, 512, 64, 32, 32])
+        video = self.temp_attn (video, cond=time_cond , mask=mask) + self.time_skip (video)  # torch.Size([1, 512, 64, 32, 32])
+        video = self.ffn(video) + self.ffn_skip(video)  # torch.Size([1, 512, 64, 32, 32])
         
         return video
